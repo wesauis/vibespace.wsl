@@ -122,13 +122,22 @@ sudo apt install x11-apps
 sbx run xeyes
 ```
 
-Create a desktop shortcut in PowerShell (change `YOU`, the name and the app):
+Create a desktop shortcut in PowerShell (interactive):
 
 ```powershell
-$s = (New-Object -ComObject WScript.Shell).CreateShortcut("$([Environment]::GetFolderPath('Desktop'))\xeyes (sbx).lnk")
-$s.TargetPath = "$env:SystemRoot\System32\wslg.exe"
-$s.Arguments = '-d Ubuntu --cd /w -- /usr/local/bin/sbx run xeyes'
-$s.Save()
+$label = Read-Host "Label"
+$command = Read-Host "Command"
+
+wsl.exe bash -c 'command -v -- "$1" >/dev/null 2>&1' _ $command
+
+if ($LASTEXITCODE -ne 0) {
+  Write-Host "'$label': '$command' not avaliable."
+} else {
+  $s = (New-Object -ComObject WScript.Shell).CreateShortcut("$([Environment]::GetFolderPath('Desktop'))\$label.lnk")
+  $s.TargetPath = (Get-Command wslg.exe).Source
+  $s.Arguments = "-d Ubuntu --cd /w -- /usr/local/bin/sbx run $command"
+  $s.Save()  
+}
 ```
 
 The Start menu entries that WSL creates by itself **do not use the sandbox**.
