@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# sbx - run a shell or app under bubblewrap on WSL2.
+# Hides Windows drives, interop and your real home; shares /w. Not a VM-grade boundary.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+usage: sbx [-n] [-G] [-g] shell | run CMD... | bg CMD... | check
+  shares /w and a separate sandbox home (~/.sbx-home)
+  -n        no network
+  -G        no GUI / audio
+  -g        allow GPU (/dev/dxg)
+EOF
+  exit "${1:-1}"
+}
+
+die() { echo "sbx: $*" >&2; exit 1; }
+
+net=1 gui=1 gpu=0
+
+while getopts ':nGgh' o; do
+  case $o in
+    n) net=0 ;;
+    G) gui=0 ;;
+    g) gpu=1 ;;
+    h) usage 0 ;;
+    *) usage ;;
+  esac
+done
+shift $((OPTIND - 1))
+
+mode=${1:-}; [ -n "$mode" ] || usage; shift
+case $mode in
+  shell) cmd=(bash -i) ;;
+  run|bg) [ $# -gt 0 ] || usage; cmd=("$@") ;;
+  check) cmd=(bash -c '
+    ok() { echo "ok    $1"; }; bad() { echo "FAIL  $1"; }
+    [ -z "$(ls -A /mnt/c 2>/dev/null)" ] && ok "no /mnt/c" || bad "/mnt/c visible"
+    [ -z "$(ls -A /run/WSL 2>/dev/null)" ] && ok "no interop sockets" || bad "/run/WSL visible"
+    [ -z "${WSL_INTEROP:-}" ] && ok "WSL_INTEROP unset" || bad "WSL_INTEROP set"
+    touch /usr/.sbx-test 2>/dev/null && bad "/usr writable" || ok "/usr read-only"
+    getent hosts example.com >/dev/null && ok "DNS works" || echo "note  no DNS (expected with -n)"
+  ') ;;
+  *) usage ;;
+esac
+
+[ "$(id -u)" -ne 0 ] || die "do not run as root"
+command -v bwrap >/dev/null || die "install it first: sudo apt install bubblewrap"
+[ -d /w ] || die "create it first: sudo install -d -o $(id -un) /w"
+box="$HOME/.sbx-home"   # one home for everything run through sbx
+mkdir -p "$box"
+uid=$(id -u)
+rt="/run/user/$uid"
+
+args=(
+  --unshare-user --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try
+  --cap-drop ALL
+  --ro-bind / /
+  --dev /dev
+  --proc /proc
+  --tmpfs /tmp
+  --tmpfs /var/tmp
+  --tmpfs /run
+  --tmpfs /mnt
+  --tmpfs /media
+  --tmpfs /home
+  --tmpfs /root
+  --bind "$box" "$HOME"
+  --bind /w /w
+  --perms 0700 --dir "$rt"
+  --clearenv
+  --setenv HOME "$HOME"
+  --setenv USER "$(id -un)"
+  --setenv SHELL /bin/bash
+  --setenv TERM "${TERM:-xterm-256color}"
+  --setenv LANG "${LANG:-C.UTF-8}"
+  --setenv PATH "$HOME/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  --setenv NPM_CONFIG_PREFIX "$HOME/.local"
+  --setenv XDG_RUNTIME_DIR "$rt"
+  --setenv SBX 1
+)
+
+# On WSL, resolv.conf usually points into /mnt/wsl, which is hidden above.
+resolv=$(realpath -m /etc/resolv.conf)
+case $resolv in
+  /mnt/*|/run/*) [ -e "$resolv" ] && args+=(--ro-bind "$resolv" "$resolv") ;;
+esac
+
+[ "$net" = 1 ] || args+=(--unshare-net)
+[ "$gpu" = 1 ] && args+=(--dev-bind-try /dev/dxg /dev/dxg)
+
+# Give back only the WSLg sockets, not all of /mnt/wslg.
+if [ "$gui" = 1 ]; then
+  w=/mnt/wslg
+  if [ -S "$w/runtime-dir/wayland-0" ]; then
+    args+=(--ro-bind "$w/runtime-dir/wayland-0" "$rt/wayland-0" --setenv WAYLAND_DISPLAY wayland-0)
+  fi
+  if [ -S "$w/.X11-unix/X0" ]; then
+    args+=(--ro-bind "$w/.X11-unix/X0" /tmp/.X11-unix/X0 --setenv DISPLAY :0)
+  fi
+  if [ -S "$w/PulseServer" ]; then
+    args+=(--ro-bind "$w/PulseServer" "$rt/pulse-native" --setenv PULSE_SERVER "unix:$rt/pulse-native")
+  fi
+fi
+
+# Stay in the current directory if it is in /w.
+start=$HOME
+case "$PWD/" in /w/*) start=$PWD ;; esac
+args+=(--chdir "$start")
+
+# Block terminal keystroke injection (TIOCSTI) back into the parent shell.
+if [ "$(cat /proc/sys/dev/tty/legacy_tiocsti 2>/dev/null || echo 1)" != 0 ]; then
+  args+=(--new-session)
+  [ "$mode" = shell ] && echo "sbx: no job control; see the tiocsti setting to get it back" >&2
+fi
+
+if [ "$mode" = bg ]; then
+  # /tmp is private inside, so the sandbox cannot redirect this log elsewhere.
+  log=$(mktemp /tmp/sbx-XXXXXX.log)
+  setsid -f bwrap "${args[@]}" -- "${cmd[@]}" </dev/null >>"$log" 2>&1
+  echo "started in background, log: $log"
+else
+  exec bwrap --die-with-parent "${args[@]}" -- "${cmd[@]}"
+fi
